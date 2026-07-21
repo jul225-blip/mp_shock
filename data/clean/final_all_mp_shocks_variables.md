@@ -1,6 +1,6 @@
 # `final_all_mp_shocks.csv` variables
 
-All series are outer-merged on `date`; a missing value means that source has no observation at that exact key. Monthly series use the first calendar day of the month at midnight. Jarociński series retain their source FOMC-event timestamps and are not aggregated.
+All series are outer-merged on `date`; a missing value means that source has no observation at that exact key. Monthly series use the first calendar day of the month at midnight. MP1 retains its original FOMC/event dates, and Jarociński series retain their source FOMC-event timestamps. Monthly and event-level rows may appear separately because the merge is outer.
 
 | Column | Description | Source | Frequency | Date meaning |
 | --- | --- | --- | --- | --- |
@@ -8,7 +8,7 @@ All series are outer-merged on `date`; a missing value means that source has no 
 | `BRW_monthly` | BRW monthly shock. | `brw-shock-series.csv` | Monthly | First day of the source month. |
 | `MPS` | Monetary-policy surprise. | `monetary-policy-surprises-data.xlsx` (`Monthly (original)`) | Monthly | Source monthly observation date. |
 | `MPS_ORTH` | Orthogonalized monetary-policy surprise. | `monetary-policy-surprises-data.xlsx` (`Monthly (original)`) | Monthly | Source monthly observation date. |
-| `MP1` | Identkurto MP1 shock. | `identkurto_replicate/work/data.csv` | Event source, represented monthly | First day of the event's calendar month. |
+| `MP1` | Identkurto MP1 shock. | `identkurto_replicate/work/data.csv` | Original FOMC/event-date level | Original source event date; never converted to month-start. |
 | `jarocinski_2024_u1_standardized` | `u1` from the standardized final output. | `U1s.csv` | FOMC event | Original `Time` timestamp. |
 | `jarocinski_2024_u2_standardized` | `u2` from the standardized final output. | `U1s.csv` | FOMC event | Original `Time` timestamp. |
 | `jarocinski_2024_u3_standardized` | `u3` from the standardized final output. | `U1s.csv` | FOMC event | Original `Time` timestamp. |
