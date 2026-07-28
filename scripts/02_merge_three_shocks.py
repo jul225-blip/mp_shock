@@ -35,7 +35,7 @@ def load_brw_shocks(path):
         .assign(
             date=lambda x: pd.to_datetime(
                 x.new_month.str.replace("m", "-", regex=False) + "-01",
-            ),
+            ).dt.normalize(),
         )
         .filter(["date", "BRW_monthly"])
     )
@@ -47,7 +47,7 @@ def load_mps_shocks(path, sheet_name):
         pd.read_excel(path, sheet_name=sheet_name)
         .rename(columns={"Unnamed: 0": "date"})
         .assign(
-            date=lambda x: pd.to_datetime(x.date, errors="coerce"),
+            date=lambda x: pd.to_datetime(x.date, errors="coerce").dt.normalize(),
         )
         .dropna(subset=["date"])
         .filter(["date", "MPS", "MPS_ORTH"])
@@ -59,17 +59,17 @@ def load_mp1_shocks(path):
     return (
         pd.read_csv(path)
         .assign(
-            date=lambda x: pd.to_datetime(x.date, errors="coerce"),
+            date=lambda x: pd.to_datetime(x.date, errors="coerce").dt.normalize(),
         )
         .dropna(subset=["date"])
         .filter(["date", "MP1"])
     )
 
 
-def load_jarocinski_2024_shocks(path_standardized, path_bp):
-    """Return Jarociński 2024 shocks at their original FOMC-event timestamps."""
-    standardized = (
-        pd.read_csv(path_standardized)
+def load_jarocinski_2024_standardized_shocks(path):
+    """Return standardized Jarociński 2024 shocks on their FOMC calendar dates."""
+    return (
+        pd.read_csv(path)
         .rename(
             columns={
                 "Time": "date",
@@ -80,12 +80,16 @@ def load_jarocinski_2024_shocks(path_standardized, path_bp):
             },
         )
         .assign(
-            date=lambda x: pd.to_datetime(x.date, errors="coerce"),
+            date=lambda x: pd.to_datetime(x.date, errors="coerce").dt.normalize(),
         )
         .dropna(subset=["date"])
     )
-    bp = (
-        pd.read_csv(path_bp)
+
+
+def load_jarocinski_2024_bp_shocks(path):
+    """Return U1bp Jarociński 2024 shocks on their FOMC calendar dates."""
+    return (
+        pd.read_csv(path)
         .rename(
             columns={
                 "Time": "date",
@@ -96,24 +100,14 @@ def load_jarocinski_2024_shocks(path_standardized, path_bp):
             },
         )
         .assign(
-            date=lambda x: pd.to_datetime(x.date, errors="coerce"),
+            date=lambda x: pd.to_datetime(x.date, errors="coerce").dt.normalize(),
         )
         .dropna(subset=["date"])
-    )
-    return (
-        standardized.merge(
-            bp,
-            on="date",
-            how="outer",
-            validate="1:1",
-        )
-        .sort_values("date")
-        .reset_index(drop=True)
     )
 
 
 def load_jarocinski_2020_shocks(path):
-    """Return Jarociński-Karadi update shocks at their FOMC-event timestamps."""
+    """Return Jarociński-Karadi shocks on their FOMC calendar dates."""
     return (
         pd.read_csv(path)
         .rename(
@@ -128,7 +122,7 @@ def load_jarocinski_2020_shocks(path):
             },
         )
         .assign(
-            date=lambda x: pd.to_datetime(x.date, errors="coerce"),
+            date=lambda x: pd.to_datetime(x.date, errors="coerce").dt.normalize(),
         )
         .dropna(subset=["date"])
         .filter(
@@ -145,8 +139,105 @@ def load_jarocinski_2020_shocks(path):
     )
 
 
-def merge_shock_series(brw, mps, mp1, jarocinski_2024, jarocinski_2020):
-    """Return all monetary-policy shock series joined on their supplied dates."""
+def first_non_missing(series):
+    """Return the sole non-missing value after monthly duplicate-date validation."""
+    values = series.dropna()
+    if values.empty:
+        return pd.NA
+    return values.iloc[0]
+
+
+def find_date_conflicts(df, source_name):
+    """Return same-date, same-variable conflicts for one monthly source dataset."""
+    conflicts = []
+    columns = [column for column in df.columns if column != "date"]
+
+    for date, group in df.groupby("date", sort=True):
+        for column in columns:
+            values = group[column].dropna().unique()
+            if len(values) > 1:
+                conflicts.append(
+                    {
+                        "date": date.strftime("%Y-%m-%d"),
+                        "variable": column,
+                        "values": values.tolist(),
+                        "source": source_name,
+                    },
+                )
+
+    return conflicts
+
+
+def collapse_monthly_sources(sources):
+    """Validate and collapse monthly sources without changing their values."""
+    conflicts = [
+        conflict
+        for source_name, df in sources.items()
+        for conflict in find_date_conflicts(df, source_name)
+    ]
+
+    if conflicts:
+        print("Monthly same-date conflicts found; final output will not be saved:", flush=True)
+        for conflict in conflicts:
+            print(
+                "  source={source} | date={date} | variable={variable} | "
+                "values={values}".format(**conflict),
+                flush=True,
+            )
+        raise ValueError(f"Found {len(conflicts)} monthly same-date variable conflicts.")
+
+    collapsed = {}
+    for source_name, df in sources.items():
+        rows_before = len(df)
+        columns = [column for column in df.columns if column != "date"]
+        collapsed[source_name] = (
+            df.groupby("date", as_index=False)
+            .agg({column: first_non_missing for column in columns})
+            .sort_values("date")
+            .reset_index(drop=True)
+        )
+        rows_collapsed = rows_before - len(collapsed[source_name])
+        print(
+            f"{source_name}: collapsed {rows_collapsed} non-conflicting monthly duplicate-date rows.",
+            flush=True,
+        )
+
+    return collapsed
+
+
+def aggregate_daily_shocks(df, source_name):
+    """Remove exact duplicates, then sum event-level shocks by calendar date."""
+    rows_before = len(df)
+    df_unique = df.drop_duplicates().copy()
+    exact_duplicates_removed = rows_before - len(df_unique)
+    shock_columns = [column for column in df_unique.columns if column != "date"]
+    df_daily = (
+        df_unique.groupby("date", as_index=False)[shock_columns]
+        .sum(min_count=1)
+        .sort_values("date")
+        .reset_index(drop=True)
+    )
+    same_date_rows_collapsed = len(df_unique) - len(df_daily)
+
+    print(
+        f"{source_name}: removed {exact_duplicates_removed} exact duplicate rows; "
+        f"collapsed {same_date_rows_collapsed} same-date event rows by summation.",
+        flush=True,
+    )
+
+    return df_daily
+
+
+def assert_unique_calendar_dates(df):
+    """Return the final data after confirming one row per calendar date."""
+    duplicated_dates = df.date.duplicated().sum()
+    if duplicated_dates:
+        raise ValueError(f"Final output has {duplicated_dates} duplicated calendar dates.")
+    return df
+
+
+def merge_shock_series(brw, mps, mp1, jarocinski_2024_standardized, jarocinski_2024_bp, jarocinski_2020):
+    """Return all normalized shock series outer-joined on calendar date."""
     return (
         brw.merge(
             mps,
@@ -154,25 +245,29 @@ def merge_shock_series(brw, mps, mp1, jarocinski_2024, jarocinski_2020):
             how="outer",
             validate="1:1",
         )
-        # MP1 retains its unique original event dates rather than being aggregated monthly.
         .merge(
             mp1,
             on="date",
             how="outer",
             validate="1:1",
         )
-        # Jarociński series retain their original FOMC timestamps and are unique by date.
         .merge(
-            jarocinski_2024,
+            jarocinski_2024_standardized,
             on="date",
             how="outer",
-            validate="m:1",
+            validate="1:1",
+        )
+        .merge(
+            jarocinski_2024_bp,
+            on="date",
+            how="outer",
+            validate="1:1",
         )
         .merge(
             jarocinski_2020,
             on="date",
             how="outer",
-            validate="m:1",
+            validate="1:1",
         )
         .sort_values("date")
         .reset_index(drop=True)
@@ -184,29 +279,29 @@ def write_variable_guide(path):
     path.write_text(
         """# `final_all_mp_shocks.csv` variables
 
-All series are outer-merged on `date`; a missing value means that source has no observation at that exact key. Monthly series use the first calendar day of the month at midnight. MP1 retains its original FOMC/event dates, and Jarociński series retain their source FOMC-event timestamps. Monthly and event-level rows may appear separately because the merge is outer.
+All sources use one shared calendar-date `date` column. Time-of-day and timezone information are removed by normalizing every timestamp to midnight. For event-level sources, exact duplicate records are removed first and distinct intraday observations on the same calendar date are summed for each shock variable with `min_count=1`. Monthly variables are not altered. The final output has exactly one row per calendar date. A missing value means that source has no observation on that calendar date. Monthly and event-level observations may appear on separate rows because the merge is outer.
 
 | Column | Description | Source | Frequency | Date meaning |
 | --- | --- | --- | --- | --- |
-| `date` | Merge key. | All sources | Mixed | Month-start timestamp for BRW, Bauer-Swanson, and MP1; original FOMC-event timestamp for Jarociński data. |
+| `date` | Shared calendar-date merge key. | All sources | Mixed | Date-only, normalized to midnight and saved as `YYYY-MM-DD`. |
 | `BRW_monthly` | BRW monthly shock. | `brw-shock-series.csv` | Monthly | First day of the source month. |
 | `MPS` | Monetary-policy surprise. | `monetary-policy-surprises-data.xlsx` (`Monthly (original)`) | Monthly | Source monthly observation date. |
 | `MPS_ORTH` | Orthogonalized monetary-policy surprise. | `monetary-policy-surprises-data.xlsx` (`Monthly (original)`) | Monthly | Source monthly observation date. |
-| `MP1` | Identkurto MP1 shock. | `identkurto_replicate/work/data.csv` | Original FOMC/event-date level | Original source event date; never converted to month-start. |
-| `jarocinski_2024_u1_standardized` | `u1` from the standardized final output. | `U1s.csv` | FOMC event | Original `Time` timestamp. |
-| `jarocinski_2024_u2_standardized` | `u2` from the standardized final output. | `U1s.csv` | FOMC event | Original `Time` timestamp. |
-| `jarocinski_2024_u3_standardized` | `u3` from the standardized final output. | `U1s.csv` | FOMC event | Original `Time` timestamp. |
-| `jarocinski_2024_u4_standardized` | `u4` from the standardized final output. | `U1s.csv` | FOMC event | Original `Time` timestamp. |
-| `jarocinski_2024_u1_bp` | `u1` from the U1bp final output. | `U1bp.csv` | FOMC event | Original `Time` timestamp. |
-| `jarocinski_2024_u2_bp` | `u2` from the U1bp final output. | `U1bp.csv` | FOMC event | Original `Time` timestamp. |
-| `jarocinski_2024_u3_bp` | `u3` from the U1bp final output. | `U1bp.csv` | FOMC event | Original `Time` timestamp. |
-| `jarocinski_2024_u4_bp` | `u4` from the U1bp final output. | `U1bp.csv` | FOMC event | Original `Time` timestamp. |
-| `jarocinski_2020_pc1` | `pc1` as supplied in the FOMC update. | `shocks_fed_jk_t.csv` | FOMC event | Original `start` timestamp. |
-| `jarocinski_2020_sp500` | `SP500` as supplied in the FOMC update. | `shocks_fed_jk_t.csv` | FOMC event | Original `start` timestamp. |
-| `jarocinski_2020_mp_pm` | `MP_pm` as supplied in the FOMC update. | `shocks_fed_jk_t.csv` | FOMC event | Original `start` timestamp. |
-| `jarocinski_2020_cbi_pm` | `CBI_pm` as supplied in the FOMC update. | `shocks_fed_jk_t.csv` | FOMC event | Original `start` timestamp. |
-| `jarocinski_2020_mp_median` | `MP_median` as supplied in the FOMC update. | `shocks_fed_jk_t.csv` | FOMC event | Original `start` timestamp. |
-| `jarocinski_2020_cbi_median` | `CBI_median` as supplied in the FOMC update. | `shocks_fed_jk_t.csv` | FOMC event | Original `start` timestamp. |
+| `MP1` | Identkurto MP1 shock. | `identkurto_replicate/work/data.csv` | Daily event | Original event calendar day; multiple distinct same-day observations are summed, never converted to month-start. |
+| `jarocinski_2024_u1_standardized` | `u1` from the standardized final output. | `U1s.csv` | Daily FOMC event | Original `Time` calendar day; distinct intraday observations are summed. |
+| `jarocinski_2024_u2_standardized` | `u2` from the standardized final output. | `U1s.csv` | Daily FOMC event | Original `Time` calendar day; distinct intraday observations are summed. |
+| `jarocinski_2024_u3_standardized` | `u3` from the standardized final output. | `U1s.csv` | Daily FOMC event | Original `Time` calendar day; distinct intraday observations are summed. |
+| `jarocinski_2024_u4_standardized` | `u4` from the standardized final output. | `U1s.csv` | Daily FOMC event | Original `Time` calendar day; distinct intraday observations are summed. |
+| `jarocinski_2024_u1_bp` | `u1` from the U1bp final output. | `U1bp.csv` | Daily FOMC event | Original `Time` calendar day; distinct intraday observations are summed. |
+| `jarocinski_2024_u2_bp` | `u2` from the U1bp final output. | `U1bp.csv` | Daily FOMC event | Original `Time` calendar day; distinct intraday observations are summed. |
+| `jarocinski_2024_u3_bp` | `u3` from the U1bp final output. | `U1bp.csv` | Daily FOMC event | Original `Time` calendar day; distinct intraday observations are summed. |
+| `jarocinski_2024_u4_bp` | `u4` from the U1bp final output. | `U1bp.csv` | Daily FOMC event | Original `Time` calendar day; distinct intraday observations are summed. |
+| `jarocinski_2020_pc1` | `pc1` as supplied in the FOMC update. | `shocks_fed_jk_t.csv` | Daily FOMC event | Original `start` calendar day; distinct intraday observations are summed. |
+| `jarocinski_2020_sp500` | `SP500` as supplied in the FOMC update. | `shocks_fed_jk_t.csv` | Daily FOMC event | Original `start` calendar day; distinct intraday observations are summed. |
+| `jarocinski_2020_mp_pm` | `MP_pm` as supplied in the FOMC update. | `shocks_fed_jk_t.csv` | Daily FOMC event | Original `start` calendar day; distinct intraday observations are summed. |
+| `jarocinski_2020_cbi_pm` | `CBI_pm` as supplied in the FOMC update. | `shocks_fed_jk_t.csv` | Daily FOMC event | Original `start` calendar day; distinct intraday observations are summed. |
+| `jarocinski_2020_mp_median` | `MP_median` as supplied in the FOMC update. | `shocks_fed_jk_t.csv` | Daily FOMC event | Original `start` calendar day; distinct intraday observations are summed. |
+| `jarocinski_2020_cbi_median` | `CBI_median` as supplied in the FOMC update. | `shocks_fed_jk_t.csv` | Daily FOMC event | Original `start` calendar day; distinct intraday observations are summed. |
 """,
         encoding="utf-8",
     )
@@ -214,21 +309,37 @@ All series are outer-merged on `date`; a missing value means that source has no 
 
 if __name__ == "__main__":
     # * MERGE ALL MONETARY-POLICY SHOCK SERIES #
-    df_shocks = merge_shock_series(
-        load_brw_shocks(FILE_BRW),
-        load_mps_shocks(FILE_MPS, sheet_name=SHEET_MPS),
-        load_mp1_shocks(FILE_MP1),
-        load_jarocinski_2024_shocks(
-            FILE_JAROCINSKI_2024_STANDARDIZED,
-            FILE_JAROCINSKI_2024_BP,
-        ),
-        load_jarocinski_2020_shocks(FILE_JAROCINSKI_2020),
+    monthly_sources = collapse_monthly_sources(
+        {
+            "BRW / Wu-Bu-Rogers": load_brw_shocks(FILE_BRW),
+            "Bauer-Swanson": load_mps_shocks(FILE_MPS, sheet_name=SHEET_MPS),
+        },
     )
+    df_shocks = merge_shock_series(
+        monthly_sources["BRW / Wu-Bu-Rogers"],
+        monthly_sources["Bauer-Swanson"],
+        aggregate_daily_shocks(load_mp1_shocks(FILE_MP1), "Identkurto MP1"),
+        aggregate_daily_shocks(
+            load_jarocinski_2024_standardized_shocks(
+                FILE_JAROCINSKI_2024_STANDARDIZED,
+            ),
+            "Jarocinski 2024 standardized",
+        ),
+        aggregate_daily_shocks(
+            load_jarocinski_2024_bp_shocks(FILE_JAROCINSKI_2024_BP),
+            "Jarocinski 2024 U1bp",
+        ),
+        aggregate_daily_shocks(
+            load_jarocinski_2020_shocks(FILE_JAROCINSKI_2020),
+            "Jarocinski-Karadi 2020 update",
+        ),
+    )
+    df_shocks = assert_unique_calendar_dates(df_shocks)
 
     print(df_shocks.head(20), flush=True)
 
     # * SAVE MERGED SHOCK SERIES #
-    df_shocks.to_csv(FILE_OUTPUT, index=False)
+    df_shocks.to_csv(FILE_OUTPUT, index=False, date_format="%Y-%m-%d")
     write_variable_guide(FILE_VARIABLE_GUIDE)
     print(f"Saved to {FILE_OUTPUT}", flush=True)
     print(f"Saved variable guide to {FILE_VARIABLE_GUIDE}", flush=True)
